@@ -38,6 +38,7 @@ from app.routes.reminders import router as reminders_router
 from app.routes.users import router as users_router
 from app.services.embedding_service import preload_embedding_model
 from app.services.knowledge_service import seed_default_knowledge_base
+from app.services.langfuse_service import shutdown_langfuse
 from app.services.prescription_service import (
     recover_stale_processing_prescriptions,
     shutdown_background_ocr_tasks,
@@ -93,6 +94,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
         await shutdown_background_ocr_tasks()
+        shutdown_langfuse()
         await close_mongodb_connection()
 
 

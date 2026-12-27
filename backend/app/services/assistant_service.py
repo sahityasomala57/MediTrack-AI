@@ -14,6 +14,7 @@ import math
 import re
 import time
 from collections import Counter
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -37,13 +38,22 @@ from app.schemas.assistant import (
     SourceReference,
 )
 from app.services.embedding_service import embed_query
+from app.services.langfuse_service import (
+    classify_error_category,
+    extract_token_usage,
+    trace_llm_generation,
+    trace_rag_retrieval,
+)
 from app.services.vector_store_service import has_vectors, search_similar
 
 logger = logging.getLogger(__name__)
 _DEFAULT_SEARCH_SIMILAR = search_similar
 _MODEL_RESOLUTION_CACHE: dict[tuple[int, str], str] = {}
-_LAST_USED_MODEL: str | None = None
-_LAST_USED_PROVIDER: str | None = None
+# Request-isolated ContextVars prevent concurrent async requests from mixing
+# model names, providers, token usage, or observability attributes.
+_LAST_USED_MODEL_VAR: ContextVar[str | None] = ContextVar("last_used_model", default=None)
+_LAST_USED_PROVIDER_VAR: ContextVar[str | None] = ContextVar("last_used_provider", default=None)
+_LAST_TOKEN_USAGE_VAR: ContextVar[dict[str, int] | None] = ContextVar("last_token_usage", default=None)
 _NON_CHAT_MODEL_TOKENS = (
     "whisper",
     "orpheus",
@@ -577,18 +587,36 @@ async def retrieve_relevant_sources(
     Returns (source_references, full_text_by_chunk_id) so the LLM receives the
     complete retrieved chunk while the API returns a concise UI excerpt.
     """
-    # Low-memory production mode: use zero-ML lexical retrieval over MongoDB chunks.
-    if search_similar is _DEFAULT_SEARCH_SIMILAR and not settings.use_vector_rag:
-        return await retrieve_relevant_sources_lexical(question)
+    use_lexical = search_similar is _DEFAULT_SEARCH_SIMILAR and not settings.use_vector_rag
+    rag_mode = "lexical" if use_lexical else "vector"
+    with trace_rag_retrieval(rag_mode=rag_mode) as obs_state:
+        try:
+            # Low-memory production mode: use zero-ML lexical retrieval over MongoDB chunks.
+            if use_lexical:
+                result = await retrieve_relevant_sources_lexical(question)
+                obs_state.source_count = len(result[0])
+                obs_state.outcome = "success"
+                return result
 
-    # Avoid loading the E5 model unnecessarily if the FAISS index has zero vectors.
-    if search_similar is _DEFAULT_SEARCH_SIMILAR and not has_vectors():
-        return [], {}
+            # Avoid loading the E5 model unnecessarily if the FAISS index has zero vectors.
+            if search_similar is _DEFAULT_SEARCH_SIMILAR and not has_vectors():
+                obs_state.source_count = 0
+                obs_state.outcome = "success"
+                return [], {}
 
-    query_vec = await asyncio.to_thread(embed_query, question)
-    hits = await asyncio.to_thread(search_similar, query_vec)
-    if not hits:
-        return [], {}
+            query_vec = await asyncio.to_thread(embed_query, question)
+            hits = await asyncio.to_thread(search_similar, query_vec)
+        except Exception as exc:
+            obs_state.source_count = 0
+            obs_state.outcome = "error"
+            obs_state.error_category = classify_error_category(exc)
+            raise
+        if not hits:
+            obs_state.source_count = 0
+            obs_state.outcome = "success"
+            return [], {}
+        obs_state.source_count = len(hits)
+        obs_state.outcome = "success"
 
     chunk_oids: list[ObjectId] = []
     for chunk_id, _score in hits:
@@ -958,13 +986,13 @@ async def _pick_fallback_groq_model(
 
 
 def get_last_used_model() -> str:
-    """Return the most recent LLM model ID used for inference."""
-    return _LAST_USED_MODEL or settings.GROQ_MODEL
+    """Return the most recent LLM model ID used for inference in this request context."""
+    return _LAST_USED_MODEL_VAR.get() or settings.GROQ_MODEL
 
 
 def get_last_used_provider() -> str | None:
     """Return the most recent LLM provider ('groq' or 'openrouter') used for inference."""
-    return _LAST_USED_PROVIDER
+    return _LAST_USED_PROVIDER_VAR.get()
 
 
 def get_provider_status() -> dict[str, Any]:
@@ -975,14 +1003,14 @@ def get_provider_status() -> dict[str, Any]:
         "openrouter_configured": bool(settings.resolved_openrouter_api_key),
         "groq_model": settings.GROQ_MODEL,
         "openrouter_model": settings.OPENROUTER_MODEL,
-        "last_provider": _LAST_USED_PROVIDER,
-        "last_model": _LAST_USED_MODEL,
+        "last_provider": _LAST_USED_PROVIDER_VAR.get(),
+        "last_model": _LAST_USED_MODEL_VAR.get(),
     }
 
 
 async def call_openrouter_llm(prompt: str) -> str:
     """Call OpenRouter Chat Completions API with timeout, single fallback model, and safe error mapping."""
-    global _LAST_USED_MODEL, _LAST_USED_PROVIDER
+    _LAST_TOKEN_USAGE_VAR.set(None)
     api_key = settings.resolved_openrouter_api_key
     if not api_key:
         raise HTTPException(
@@ -1042,12 +1070,13 @@ async def call_openrouter_llm(prompt: str) -> str:
                 detail="OpenRouter returned an empty response.",
             )
         actual_model = str(data.get("model") or model_name).strip()
+        _LAST_TOKEN_USAGE_VAR.set(extract_token_usage(data))
         return content.strip(), actual_model
 
     try:
         text, used_model = await _post_openrouter(primary_model)
-        _LAST_USED_MODEL = used_model
-        _LAST_USED_PROVIDER = "openrouter"
+        _LAST_USED_MODEL_VAR.set(used_model)
+        _LAST_USED_PROVIDER_VAR.set("openrouter")
         return text
     except LookupError:
         for candidate in settings.openrouter_fallback_models_list[:1]:
@@ -1055,8 +1084,8 @@ async def call_openrouter_llm(prompt: str) -> str:
                 continue
             try:
                 text, used_model = await _post_openrouter(candidate)
-                _LAST_USED_MODEL = used_model
-                _LAST_USED_PROVIDER = "openrouter"
+                _LAST_USED_MODEL_VAR.set(used_model)
+                _LAST_USED_PROVIDER_VAR.set("openrouter")
                 return text
             except Exception:
                 break
@@ -1084,125 +1113,92 @@ async def call_openrouter_llm(prompt: str) -> str:
         ) from exc
 
 
-async def call_llm_with_fallback(prompt: str) -> tuple[str, str, str, bool]:
+def _get_and_clear_token_usage() -> dict[str, int] | None:
+    usage = _LAST_TOKEN_USAGE_VAR.get()
+    _LAST_TOKEN_USAGE_VAR.set(None)
+    return usage
+
+
+async def call_llm_with_fallback(
+    prompt: str,
+    *,
+    operation: str = "assistant_chat",
+    extra_metadata: dict[str, Any] | None = None,
+) -> tuple[str, str, str, bool]:
     """Call primary LLM provider and fall back to secondary provider only on failure if configured."""
     primary = settings.AI_PRIMARY_PROVIDER.strip().lower() or "groq"
     has_groq = bool(settings.resolved_groq_api_key)
     has_openrouter = bool(settings.resolved_openrouter_api_key)
 
-    if primary == "openrouter":
+    async def _attempt(
+        provider: str,
+        model_default: str,
+        fallback: bool,
+        fn: Any,
+    ) -> tuple[str, str, str, bool]:
+        _get_and_clear_token_usage()
+        _LAST_USED_MODEL_VAR.set(None)
+        _LAST_USED_PROVIDER_VAR.set(None)
         t0 = time.perf_counter()
+        with trace_llm_generation(
+            operation=operation,
+            provider=provider,
+            model=model_default,
+            fallback=fallback,
+            extra_metadata=extra_metadata,
+        ) as obs_state:
+            try:
+                text = await fn(prompt)
+                model = get_last_used_model()
+                usage = _get_and_clear_token_usage()
+                duration = time.perf_counter() - t0
+                obs_state.model = model
+                obs_state.outcome = "success"
+                obs_state.usage_details = usage
+                record_ai_request(
+                    provider=provider,
+                    model=model,
+                    fallback=fallback,
+                    outcome="success",
+                    duration_seconds=duration,
+                )
+                return text, provider, model, fallback
+            except Exception as exc:
+                _get_and_clear_token_usage()
+                duration = time.perf_counter() - t0
+                obs_state.model = model_default
+                obs_state.outcome = "error"
+                obs_state.error_category = classify_error_category(exc)
+                record_ai_request(
+                    provider=provider,
+                    model=model_default,
+                    fallback=fallback,
+                    outcome="error",
+                    duration_seconds=duration,
+                )
+                raise
+
+    if primary == "openrouter":
         try:
-            text = await call_openrouter_llm(prompt)
-            model = get_last_used_model()
-            record_ai_request(
-                provider="openrouter",
-                model=model,
-                fallback=False,
-                outcome="success",
-                duration_seconds=time.perf_counter() - t0,
-            )
-            return text, "openrouter", model, False
+            return await _attempt("openrouter", settings.OPENROUTER_MODEL, False, call_openrouter_llm)
         except HTTPException as primary_exc:
-            record_ai_request(
-                provider="openrouter",
-                model=settings.OPENROUTER_MODEL,
-                fallback=False,
-                outcome="error",
-                duration_seconds=time.perf_counter() - t0,
-            )
             if has_groq:
                 logger.info("Primary provider OpenRouter failed (%s); falling back to Groq.", primary_exc.status_code)
-                t1 = time.perf_counter()
-                try:
-                    text = await call_groq_llm(prompt)
-                    model = get_last_used_model()
-                    record_ai_request(
-                        provider="groq",
-                        model=model,
-                        fallback=True,
-                        outcome="success",
-                        duration_seconds=time.perf_counter() - t1,
-                    )
-                    return text, "groq", model, True
-                except Exception:
-                    record_ai_request(
-                        provider="groq",
-                        model=settings.GROQ_MODEL,
-                        fallback=True,
-                        outcome="error",
-                        duration_seconds=time.perf_counter() - t1,
-                    )
-                    raise
-            raise
-        except Exception:
-            record_ai_request(
-                provider="openrouter",
-                model=settings.OPENROUTER_MODEL,
-                fallback=False,
-                outcome="error",
-                duration_seconds=time.perf_counter() - t0,
-            )
+                return await _attempt("groq", settings.GROQ_MODEL, True, call_groq_llm)
             raise
     else:
-        t0 = time.perf_counter()
         try:
-            text = await call_groq_llm(prompt)
-            model = get_last_used_model()
-            record_ai_request(
-                provider="groq",
-                model=model,
-                fallback=False,
-                outcome="success",
-                duration_seconds=time.perf_counter() - t0,
-            )
-            return text, "groq", model, False
+            return await _attempt("groq", settings.GROQ_MODEL, False, call_groq_llm)
         except HTTPException as primary_exc:
-            record_ai_request(
-                provider="groq",
-                model=settings.GROQ_MODEL,
-                fallback=False,
-                outcome="error",
-                duration_seconds=time.perf_counter() - t0,
-            )
             if has_openrouter:
                 logger.info("Primary provider Groq failed (%s); falling back to OpenRouter.", primary_exc.status_code)
-                t1 = time.perf_counter()
-                try:
-                    text = await call_openrouter_llm(prompt)
-                    model = get_last_used_model()
-                    record_ai_request(
-                        provider="openrouter",
-                        model=model,
-                        fallback=True,
-                        outcome="success",
-                        duration_seconds=time.perf_counter() - t1,
-                    )
-                    return text, "openrouter", model, True
-                except Exception:
-                    record_ai_request(
-                        provider="openrouter",
-                        model=settings.OPENROUTER_MODEL,
-                        fallback=True,
-                        outcome="error",
-                        duration_seconds=time.perf_counter() - t1,
-                    )
-                    raise
-            raise
-        except Exception:
-            record_ai_request(
-                provider="groq",
-                model=settings.GROQ_MODEL,
-                fallback=False,
-                outcome="error",
-                duration_seconds=time.perf_counter() - t0,
-            )
+                return await _attempt("openrouter", settings.OPENROUTER_MODEL, True, call_openrouter_llm)
             raise
 
 
 async def call_groq_llm(prompt: str) -> str:
     """Call Groq Cloud API with timeout, model-availability fallback, and safe error mapping."""
-    global _LAST_USED_MODEL
+    _LAST_TOKEN_USAGE_VAR.set(None)
     api_key = settings.resolved_groq_api_key
     if not api_key:
         raise HTTPException(
@@ -1253,12 +1249,13 @@ async def call_groq_llm(prompt: str) -> str:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="AI provider returned an empty response.",
             )
+        _LAST_TOKEN_USAGE_VAR.set(extract_token_usage(completion))
         return content.strip()
 
     try:
         text = await _complete(target_model)
-        _LAST_USED_MODEL = target_model
-        _LAST_USED_PROVIDER = "groq"
+        _LAST_USED_MODEL_VAR.set(target_model)
+        _LAST_USED_PROVIDER_VAR.set("groq")
         return text
     except (NotFoundError, BadRequestError) as exc:
         status_code = getattr(exc, "status_code", None)
@@ -1275,8 +1272,8 @@ async def call_groq_llm(prompt: str) -> str:
                 try:
                     text = await _complete(fallback_model)
                     _MODEL_RESOLUTION_CACHE[cache_key] = fallback_model
-                    _LAST_USED_MODEL = fallback_model
-                    _LAST_USED_PROVIDER = "groq"
+                    _LAST_USED_MODEL_VAR.set(fallback_model)
+                    _LAST_USED_PROVIDER_VAR.set("groq")
                     return text
                 except Exception as retry_exc:
                     logger.warning("Groq fallback model call failed (%s).", type(retry_exc).__name__)
@@ -1368,7 +1365,11 @@ async def ask_assistant(
             "Briefly offer to help explain medicine instructions, check their saved medicines/reminders, or clarify general guidance. "
             "Do not invent any medical facts."
         )
-        answer, used_provider, used_model, fallback_used = await call_llm_with_fallback(greeting_prompt)
+        answer, used_provider, used_model, fallback_used = await call_llm_with_fallback(
+            greeting_prompt,
+            operation="assistant_greeting",
+            extra_metadata={"language_code": lang_code},
+        )
         insufficient = False
     else:
         retrieved = await retrieve_relevant_sources(payload.question)
@@ -1421,7 +1422,16 @@ async def ask_assistant(
                 language_name=lang_name,
                 recent_turns=recent_turns,
             )
-            answer, used_provider, used_model, fallback_used = await call_llm_with_fallback(prompt)
+            answer, used_provider, used_model, fallback_used = await call_llm_with_fallback(
+                prompt,
+                operation="assistant_chat",
+                extra_metadata={
+                    "rag_mode": "lexical" if not settings.use_vector_rag else "vector",
+                    "source_count": len(sources),
+                    "has_personal_context": bool(personal_context),
+                    "language_code": lang_code,
+                },
+            )
             insufficient = False
 
     now = datetime.now(UTC)
