@@ -15,7 +15,7 @@ Health endpoints (`/health`, `/health/database`, `/health/ready`) never depend o
 
 - `meditrack_http_requests_total{method, route, status_code}` — Counter of handled HTTP requests (excludes `/metrics`).
 - `meditrack_http_request_duration_seconds{method, route}` — Histogram of HTTP request latency.
-- `meditrack_http_requests_in_progress{method, route}` — Gauge of in-flight HTTP requests.
+- `meditrack_http_requests_in_progress{method}` — Gauge of in-flight HTTP requests (method-only label because the route template is not matched yet when entering middleware).
 - `meditrack_ai_requests_total{provider, model, fallback, outcome}` — Counter of LLM calls (`provider` in `groq`/`openrouter`/`unknown`, `fallback` in `true`/`false`, `outcome` in `success`/`error`).
 - `meditrack_ai_request_duration_seconds{provider, model, fallback, outcome}` — Histogram of LLM latency.
 

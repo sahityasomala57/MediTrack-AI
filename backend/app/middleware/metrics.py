@@ -65,7 +65,7 @@ try:
     _HTTP_IN_PROGRESS = Gauge(
         "meditrack_http_requests_in_progress",
         "HTTP requests currently in progress.",
-        labelnames=("method", "route"),
+        labelnames=("method",),
         registry=_REGISTRY,
     )
     _AI_REQUESTS_TOTAL = Counter(
@@ -204,9 +204,7 @@ class PrometheusMetricsMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         method = request.method.upper()
-        # Use a safe label before routing, then resolve the matched route template after.
-        pre_route = _normalize_route_label(request)
-        _HTTP_IN_PROGRESS.labels(method=method, route=pre_route).inc()
+        _HTTP_IN_PROGRESS.labels(method=method).inc()
         start = time.perf_counter()
         status_code = 500
         try:
@@ -215,7 +213,7 @@ class PrometheusMetricsMiddleware(BaseHTTPMiddleware):
             return response
         finally:
             duration = max(0.0, time.perf_counter() - start)
-            _HTTP_IN_PROGRESS.labels(method=method, route=pre_route).dec()
+            _HTTP_IN_PROGRESS.labels(method=method).dec()
             route_label = _normalize_route_label(request)
             _HTTP_REQUESTS_TOTAL.labels(
                 method=method,

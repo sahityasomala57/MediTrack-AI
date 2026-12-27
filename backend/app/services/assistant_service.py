@@ -1135,6 +1135,15 @@ async def call_llm_with_fallback(prompt: str) -> tuple[str, str, str, bool]:
                     )
                     raise
             raise
+        except Exception:
+            record_ai_request(
+                provider="openrouter",
+                model=settings.OPENROUTER_MODEL,
+                fallback=False,
+                outcome="error",
+                duration_seconds=time.perf_counter() - t0,
+            )
+            raise
     else:
         t0 = time.perf_counter()
         try:
@@ -1179,6 +1188,15 @@ async def call_llm_with_fallback(prompt: str) -> tuple[str, str, str, bool]:
                         duration_seconds=time.perf_counter() - t1,
                     )
                     raise
+            raise
+        except Exception:
+            record_ai_request(
+                provider="groq",
+                model=settings.GROQ_MODEL,
+                fallback=False,
+                outcome="error",
+                duration_seconds=time.perf_counter() - t0,
+            )
             raise
 
 

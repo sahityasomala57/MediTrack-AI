@@ -162,3 +162,161 @@ def test_metrics_startup_imports_no_heavy_ml_modules() -> None:
     )
     assert res.returncode == 0, f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}"
     assert "OK" in res.stdout
+
+
+def test_parameterized_route_label_and_in_progress_returns_to_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "METRICS_ENABLED", True)
+    monkeypatch.setattr(settings, "METRICS_TOKEN", "")
+    client = TestClient(app)
+
+    resp = client.get("/prescriptions/660000000000000000000042?token=leak")
+    assert resp.status_code == 401
+
+    body = client.get("/metrics").text
+    assert 'route="/prescriptions/{prescription_id}"' in body
+    assert "660000000000000000000042" not in body
+    assert "token=leak" not in body
+    # In-progress gauge uses method-only label (never misleading route="__unmatched__")
+    assert 'meditrack_http_requests_in_progress{method="GET"} 0.0' in body
+    assert 'meditrack_http_requests_in_progress{method="GET",route=' not in body
+
+
+def test_metrics_malformed_authorization_headers_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "METRICS_ENABLED", True)
+    monkeypatch.setattr(settings, "METRICS_TOKEN", "expected-token")
+    client = TestClient(app)
+
+    for bad_header in ({}, {"Authorization": "Basic dXNlcjpwYXNz"}, {"Authorization": "Bearer "}, {"Authorization": "Bearer"}):
+        resp = client.get("/metrics", headers=bad_header)
+        assert resp.status_code == 401
+        assert "expected-token" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_ai_metrics_groq_only_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "METRICS_ENABLED", True)
+    monkeypatch.setattr(settings, "METRICS_TOKEN", "")
+    monkeypatch.setattr(settings, "AI_PRIMARY_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")
+
+    sample_before = metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq",
+        model="llama-3.3-70b-versatile",
+        fallback="false",
+        outcome="success",
+    )._value.get()
+
+    with (
+        patch.object(assistant_service, "call_groq_llm", new=AsyncMock(return_value="ok")),
+        patch.object(assistant_service, "get_last_used_model", return_value="llama-3.3-70b-versatile"),
+    ):
+        text, provider, model, used_fallback = await assistant_service.call_llm_with_fallback("prompt")
+
+    assert (text, provider, model, used_fallback) == ("ok", "groq", "llama-3.3-70b-versatile", False)
+    sample_after = metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq",
+        model="llama-3.3-70b-versatile",
+        fallback="false",
+        outcome="success",
+    )._value.get()
+    assert sample_after == sample_before + 1.0
+
+
+@pytest.mark.asyncio
+async def test_ai_metrics_both_providers_fail_preserves_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "METRICS_ENABLED", True)
+    monkeypatch.setattr(settings, "AI_PRIMARY_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "fake-openrouter-key")
+
+    groq_err_before = metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq", model=settings.GROQ_MODEL, fallback="false", outcome="error"
+    )._value.get()
+    or_err_before = metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="openrouter", model=settings.OPENROUTER_MODEL, fallback="true", outcome="error"
+    )._value.get()
+
+    with (
+        patch.object(assistant_service, "call_groq_llm", new=AsyncMock(side_effect=HTTPException(502, "groq failed"))),
+        patch.object(assistant_service, "call_openrouter_llm", new=AsyncMock(side_effect=HTTPException(503, "openrouter failed"))),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await assistant_service.call_llm_with_fallback("prompt")
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "openrouter failed"
+    assert metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq", model=settings.GROQ_MODEL, fallback="false", outcome="error"
+    )._value.get() == groq_err_before + 1.0
+    assert metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="openrouter", model=settings.OPENROUTER_MODEL, fallback="true", outcome="error"
+    )._value.get() == or_err_before + 1.0
+
+
+@pytest.mark.asyncio
+async def test_ai_metrics_non_http_exception_from_primary_recorded_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "METRICS_ENABLED", True)
+    monkeypatch.setattr(settings, "AI_PRIMARY_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "fake-openrouter-key")
+
+    err_before = metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq", model=settings.GROQ_MODEL, fallback="false", outcome="error"
+    )._value.get()
+    or_mock = AsyncMock()
+
+    with (
+        patch.object(assistant_service, "call_groq_llm", new=AsyncMock(side_effect=RuntimeError("unexpected boom"))),
+        patch.object(assistant_service, "call_openrouter_llm", new=or_mock),
+    ):
+        with pytest.raises(RuntimeError, match="unexpected boom"):
+            await assistant_service.call_llm_with_fallback("prompt")
+
+    # Recorded exactly once and did NOT trigger fallback for non-HTTPException
+    assert metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq", model=settings.GROQ_MODEL, fallback="false", outcome="error"
+    )._value.get() == err_before + 1.0
+    or_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ai_metrics_openrouter_primary_fallback_to_groq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "METRICS_ENABLED", True)
+    monkeypatch.setattr(settings, "AI_PRIMARY_PROVIDER", "openrouter")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "fake-openrouter-key")
+
+    or_err_before = metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="openrouter", model=settings.OPENROUTER_MODEL, fallback="false", outcome="error"
+    )._value.get()
+    groq_ok_before = metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq", model="llama-3.3-70b-versatile", fallback="true", outcome="success"
+    )._value.get()
+
+    with (
+        patch.object(assistant_service, "call_openrouter_llm", new=AsyncMock(side_effect=HTTPException(429, "rate limited"))),
+        patch.object(assistant_service, "call_groq_llm", new=AsyncMock(return_value="groq fallback ok")),
+        patch.object(assistant_service, "get_last_used_model", return_value="llama-3.3-70b-versatile"),
+    ):
+        text, provider, model, used_fallback = await assistant_service.call_llm_with_fallback("prompt")
+
+    assert (text, provider, model, used_fallback) == ("groq fallback ok", "groq", "llama-3.3-70b-versatile", True)
+    assert metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="openrouter", model=settings.OPENROUTER_MODEL, fallback="false", outcome="error"
+    )._value.get() == or_err_before + 1.0
+    assert metrics_mod._AI_REQUESTS_TOTAL.labels(
+        provider="groq", model="llama-3.3-70b-versatile", fallback="true", outcome="success"
+    )._value.get() == groq_ok_before + 1.0
