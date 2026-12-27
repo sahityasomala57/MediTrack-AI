@@ -253,7 +253,7 @@ export default function Medicines() {
                 onChange={e => setSearch(e.target.value)}
                 placeholder={t('medicines.searchPlaceholder')}
                 aria-label={t('medicines.searchPlaceholder')}
-                className="input py-2 pl-9 text-xs"
+                className="input !pl-10 py-2 text-xs"
               />
             </div>
             <select

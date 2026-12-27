@@ -933,13 +933,18 @@ export default function Upload() {
                           {activeRx.error_message}
                         </AlertBanner>
                       )}
-                      {activeRx.original_extraction?.warnings?.length > 0 && (
-                        <AlertBanner variant="warning" title={t('upload.extractionWarnings')}>
-                          <ul className="list-inside list-disc space-y-0.5 text-xs">
-                            {activeRx.original_extraction.warnings.map((w, i) => <li key={i}>{w}</li>)}
-                          </ul>
-                        </AlertBanner>
-                      )}
+                      {(() => {
+                        const extraWarnings = (activeRx.original_extraction?.warnings || []).filter(
+                          w => w && w !== activeRx.error_message
+                        )
+                        return extraWarnings.length > 0 ? (
+                          <AlertBanner variant="warning" title={t('upload.extractionWarnings')}>
+                            <ul className="list-inside list-disc space-y-0.5 text-xs">
+                              {extraWarnings.map((w, i) => <li key={i}>{w}</li>)}
+                            </ul>
+                          </AlertBanner>
+                        ) : null
+                      })()}
                       {activeRx.ocr_text && (
                         <details
                           open={draftMeds.length === 0 || activeRx.processing_status === 'failed'}
@@ -1028,10 +1033,14 @@ export default function Upload() {
                       <AlertTriangle size={24} className="mx-auto text-amber-600 dark:text-amber-400" />
                       <div className="space-y-1">
                         <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                          No medicines could be reliably parsed
+                          {activeRx?.ocr_pages?.some(p => p.method === 'manual_review_required')
+                            ? 'Manual entry required for scanned image'
+                            : 'No medicines could be reliably parsed'}
                         </h3>
                         <p className="mx-auto max-w-lg text-xs text-slate-600 dark:text-slate-300">
-                          The document could not be automatically structured into medicine rows (unreadable handwriting, layout braces, or missing labels). Compare the original prescription preview and raw OCR text on the left, then enter each verified medicine manually.
+                          {activeRx?.ocr_pages?.some(p => p.method === 'manual_review_required')
+                            ? 'Automatic scanned-image OCR is disabled on this low-memory deployment to keep the service reliable. Please enter each medicine from the prescription preview on the left, or upload a digital PDF with selectable text.'
+                            : 'The document could not be automatically structured into medicine rows (unreadable handwriting, layout braces, or missing labels). Compare the original prescription preview and raw OCR text on the left, then enter each verified medicine manually.'}
                         </p>
                       </div>
                       <div className="flex flex-wrap justify-center gap-2 pt-1">

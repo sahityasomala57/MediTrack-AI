@@ -420,7 +420,7 @@ export default function Reminders() {
                   value={selectedDate}
                   aria-label={t('reminders.pickDate')}
                   onChange={e => e.target.value && setSelectedDate(e.target.value)}
-                  className="input !w-auto py-1.5 pl-8 text-xs"
+                  className="input !w-auto !pl-9 py-1.5 text-xs"
                 />
               </div>
             </div>

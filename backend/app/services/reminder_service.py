@@ -1077,3 +1077,116 @@ async def sync_confirmed_prescription_reminders(
                 active_reminder_ids.append(str(ins.inserted_id))
 
     return active_reminder_ids, skipped_meds
+
+
+async def sync_reminders_for_medicine(
+    owner_user_id: str,
+    medicine_id: str,
+) -> list[str]:
+    """Auto-create slot reminders for a manually added medicine with a valid schedule.
+
+    Never fabricates a reminder schedule when frequency or duration/end_date is missing
+    or unclear. Deduplicates by slot_period / reminder_time so re-running never creates
+    duplicate reminders.
+    """
+    med_oid = parse_object_id(medicine_id, label="medicine_id")
+    med_doc = await get_collection("medicines").find_one(
+        {"_id": med_oid, "owner_user_id": owner_user_id},
+    )
+    if med_doc is None or (med_doc.get("status") or "Active") != "Active":
+        return []
+
+    slots = _resolve_schedule_slots(
+        med_doc.get("frequency_pattern"),
+        med_doc.get("frequency"),
+        bedtime_dose=med_doc.get("bedtime_dose"),
+    )
+    if not slots:
+        return []
+
+    user_doc = await get_collection("users").find_one({"supabase_user_id": owner_user_id})
+    user_times = dict(DEFAULT_REMINDER_TIMES)
+    if isinstance(user_doc, dict) and isinstance(user_doc.get("reminder_times"), dict):
+        for key in ("morning", "afternoon", "evening", "bedtime"):
+            val = user_doc["reminder_times"].get(key)
+            if isinstance(val, str) and re.match(r"^(?:[01]\d|2[0-3]):[0-5]\d$", val):
+                user_times[key] = val
+
+    raw_tz = (user_doc.get("preferred_timezone") if isinstance(user_doc, dict) else None) or "Asia/Kolkata"
+    tz = _validate_tz_param(raw_tz)
+    now = datetime.now(UTC)
+    local_today = now.astimezone(tz).date()
+
+    med_start: date | None = None
+    if isinstance(med_doc.get("start_date"), str):
+        try:
+            med_start = date.fromisoformat(med_doc["start_date"])
+        except ValueError:
+            med_start = None
+    if med_start is None:
+        med_start = local_today
+
+    _, _, _, computed_end = parse_frequency_and_duration(
+        med_doc.get("frequency"),
+        med_doc.get("duration"),
+        med_start,
+        frequency_pattern=med_doc.get("frequency_pattern"),
+    )
+    med_end: date | None = None
+    if isinstance(med_doc.get("end_date"), str):
+        try:
+            med_end = date.fromisoformat(med_doc["end_date"])
+        except ValueError:
+            med_end = None
+    if med_end is None:
+        med_end = computed_end
+    if med_end is None:
+        # Never invent an ongoing/arbitrary duration when neither end_date nor duration is known.
+        return []
+    if med_end < med_start:
+        med_end = med_start
+
+    rem_col = get_collection("reminders")
+    existing = await rem_col.find(
+        {"owner_user_id": owner_user_id, "medicine_id": medicine_id}
+    ).to_list(length=None)
+    existing_slots = {r.get("slot_period") for r in existing if r.get("slot_period")}
+    existing_times = {r.get("reminder_time") for r in existing if r.get("reminder_time")}
+
+    strength = med_doc.get("dosage_strength")
+    base_title = f"{med_doc['name']} ({strength})" if strength else med_doc["name"]
+    created_ids: list[str] = []
+
+    for slot_key, _slot_label in slots:
+        time_hhmm = user_times.get(slot_key, DEFAULT_REMINDER_TIMES[slot_key])
+        if slot_key in existing_slots or time_hhmm in existing_times:
+            continue
+        ins = await rem_col.insert_one(
+            {
+                "owner_user_id": owner_user_id,
+                "medicine_id": medicine_id,
+                "family_profile_id": med_doc.get("family_profile_id"),
+                "title": base_title[:150],
+                "reminder_time": time_hhmm,
+                "timezone": raw_tz,
+                "recurrence_type": RecurrenceType.DAILY.value,
+                "weekdays": [],
+                "start_date": med_start.isoformat(),
+                "end_date": med_end.isoformat(),
+                "food_instructions": med_doc.get("food_instructions"),
+                "additional_instructions": med_doc.get("additional_instructions"),
+                "dosage_strength": strength,
+                "dose_per_administration": med_doc.get("dose_per_administration"),
+                "slot_period": slot_key,
+                "prescription_id": med_doc.get("prescription_id"),
+                "source_type": "manual",
+                "is_active": True,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        created_ids.append(str(ins.inserted_id))
+        existing_slots.add(slot_key)
+        existing_times.add(time_hhmm)
+
+    return created_ids

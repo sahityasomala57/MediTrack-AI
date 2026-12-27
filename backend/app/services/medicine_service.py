@@ -1,5 +1,6 @@
 """Async MongoDB business logic for Medicine Management and stock tracking."""
 
+import logging
 import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -18,6 +19,8 @@ from app.schemas.medicine import (
     MedicineStockUpdateRequest,
     MedicineUpdateRequest,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_object_id(value: str, label: str = "medicine_id") -> ObjectId:
@@ -146,6 +149,20 @@ async def create_medicine(
     collection = get_collection("medicines")
     result = await collection.insert_one(document)
     document["_id"] = result.inserted_id
+
+    # Auto-generate reminders strictly when the user supplied a valid frequency & finite duration/end_date.
+    if payload.status == MedicineStatus.ACTIVE and (payload.frequency or payload.frequency_pattern or payload.bedtime_dose):
+        try:
+            from app.services.reminder_service import sync_reminders_for_medicine
+
+            await sync_reminders_for_medicine(owner_user_id, str(result.inserted_id))
+        except Exception as exc:
+            logger.warning(
+                "Auto-reminder sync failed after creating medicine %s (%s).",
+                result.inserted_id,
+                type(exc).__name__,
+            )
+
     return _serialize_medicine(document)
 
 
@@ -280,6 +297,20 @@ async def update_medicine(
             {"owner_user_id": owner_user_id, "medicine_id": medicine_id},
             {"$set": rem_sync},
         )
+
+    # Sync/create missing slot reminders if an active medicine is updated with schedule info.
+    schedule_keys = {"frequency", "frequency_pattern", "bedtime_dose", "duration", "start_date", "end_date", "status"}
+    if updated_doc.get("status") == MedicineStatus.ACTIVE.value and (schedule_keys & updates.keys()):
+        try:
+            from app.services.reminder_service import sync_reminders_for_medicine
+
+            await sync_reminders_for_medicine(owner_user_id, medicine_id)
+        except Exception as exc:
+            logger.warning(
+                "Auto-reminder sync failed after updating medicine %s (%s).",
+                medicine_id,
+                type(exc).__name__,
+            )
 
     return _serialize_medicine(updated_doc)
 

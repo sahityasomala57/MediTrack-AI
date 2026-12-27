@@ -407,7 +407,10 @@ export default function MedicineLookup() {
 
               {interResult.unavailable_medicines?.length > 0 && (
                 <AlertBanner variant="info" title={t('lookup.tabInteractions')}>
-                  {t('lookup.unavailableRecords', { names: interResult.unavailable_medicines.join(', ') })}
+                  <p>{t('lookup.unavailableRecords', { names: interResult.unavailable_medicines.join(', ') })}</p>
+                  <p className="mt-1 text-xs opacity-90">
+                    Tip: Enter individual generic drug names (for example, glimepiride, glipizide, or glyburide) rather than drug class names to match official FDA/DailyMed labels.
+                  </p>
                 </AlertBanner>
               )}
             </Card>

@@ -244,7 +244,7 @@ export function MedicineModal({ open, onClose, initialMedicine = null, onSave, i
         </div>
 
         {isLive ? (
-          <div className="grid gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-4 dark:border-slate-800 dark:bg-slate-900/50">
+          <div className="grid items-end gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-4 dark:border-slate-800 dark:bg-slate-900/50">
             <Field
               label={t('medicines.fieldStock')}
               type="number"
