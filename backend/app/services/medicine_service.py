@@ -150,8 +150,16 @@ async def create_medicine(
     result = await collection.insert_one(document)
     document["_id"] = result.inserted_id
 
-    # Auto-generate reminders strictly when the user supplied a valid frequency & finite duration/end_date.
-    if payload.status == MedicineStatus.ACTIVE and (payload.frequency or payload.frequency_pattern or payload.bedtime_dose):
+    # Auto-generate reminders strictly when the user supplied a valid frequency/dose slots & finite duration/end_date.
+    has_schedule_hint = bool(
+        payload.frequency
+        or payload.frequency_pattern
+        or payload.morning_dose
+        or payload.afternoon_dose
+        or payload.evening_dose
+        or payload.bedtime_dose
+    )
+    if payload.status == MedicineStatus.ACTIVE and has_schedule_hint:
         try:
             from app.services.reminder_service import sync_reminders_for_medicine
 
@@ -298,8 +306,23 @@ async def update_medicine(
             {"$set": rem_sync},
         )
 
-    # Sync/create missing slot reminders if an active medicine is updated with schedule info.
-    schedule_keys = {"frequency", "frequency_pattern", "bedtime_dose", "duration", "start_date", "end_date", "status"}
+    # Sync/create/update slot reminders if an active medicine is updated with schedule info.
+    schedule_keys = {
+        "frequency",
+        "frequency_pattern",
+        "morning_dose",
+        "afternoon_dose",
+        "evening_dose",
+        "bedtime_dose",
+        "duration",
+        "start_date",
+        "end_date",
+        "status",
+        "dosage_strength",
+        "food_instructions",
+        "additional_instructions",
+        "dose_per_administration",
+    }
     if updated_doc.get("status") == MedicineStatus.ACTIVE.value and (schedule_keys & updates.keys()):
         try:
             from app.services.reminder_service import sync_reminders_for_medicine

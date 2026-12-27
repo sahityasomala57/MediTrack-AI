@@ -912,10 +912,12 @@ async def _sync_confirmed_medicines(
         item_id = raw_item_id.strip() if isinstance(raw_item_id, str) and raw_item_id.strip() else f"rxm_{uuid4().hex}"
         item["item_id"] = item_id
 
-        item_start: date | None = override_start_date
-        if item_start is None and item.get("start_date"):
+        item_start: date | None = None
+        if item.get("start_date"):
             raw_s = item["start_date"]
             item_start = raw_s if isinstance(raw_s, date) else _from_iso_date(raw_s)
+        if item_start is None:
+            item_start = override_start_date
         if item_start is None:
             item_start = rx_date_val
 
