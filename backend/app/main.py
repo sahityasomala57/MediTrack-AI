@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -16,6 +16,10 @@ from app.database import (
     check_database_connection,
     close_mongodb_connection,
     connect_to_mongodb,
+)
+from app.middleware.metrics import (
+    PrometheusMetricsMiddleware,
+    build_metrics_response,
 )
 from app.middleware.security import RateLimitMiddleware, SecurityHeadersMiddleware
 from app.routes.adherence import router as adherence_router
@@ -103,6 +107,7 @@ app = FastAPI(
 
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(PrometheusMetricsMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
@@ -160,6 +165,12 @@ async def health_check() -> dict[str, str]:
         "application": settings.APP_NAME,
         "version": settings.APP_VERSION,
     }
+
+
+@app.get("/metrics", tags=["Observability"], include_in_schema=False)
+async def prometheus_metrics(request: Request) -> Response:
+    """Expose lightweight Prometheus metrics with optional bearer-token protection."""
+    return build_metrics_response(request)
 
 
 @app.get("/health/database", tags=["Health"])

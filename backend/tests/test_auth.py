@@ -462,6 +462,9 @@ def test_all_domain_routes_depend_on_get_current_user() -> None:
             header_names = {h.name for h in route.dependant.header_params}
             assert "x_scheduler_secret" in header_names or "x-scheduler-secret" in header_names
             continue
+        if route.path == "/metrics":
+            # Prometheus scrape endpoint (guarded by METRICS_ENABLED + optional METRICS_TOKEN; no PII)
+            continue
         assert _has_dependency(route.dependant, get_current_user), (
             f"Route {route.path} missing get_current_user dependency"
         )

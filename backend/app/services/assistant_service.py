@@ -12,6 +12,7 @@ import asyncio
 import logging
 import math
 import re
+import time
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
@@ -23,6 +24,7 @@ from pymongo import DESCENDING, ReturnDocument
 
 from app.config import settings
 from app.database import get_collection
+from app.middleware.metrics import record_ai_request
 from app.schemas.assistant import (
     ChatMessage,
     ChatRequest,
@@ -1089,24 +1091,94 @@ async def call_llm_with_fallback(prompt: str) -> tuple[str, str, str, bool]:
     has_openrouter = bool(settings.resolved_openrouter_api_key)
 
     if primary == "openrouter":
+        t0 = time.perf_counter()
         try:
             text = await call_openrouter_llm(prompt)
-            return text, "openrouter", get_last_used_model(), False
+            model = get_last_used_model()
+            record_ai_request(
+                provider="openrouter",
+                model=model,
+                fallback=False,
+                outcome="success",
+                duration_seconds=time.perf_counter() - t0,
+            )
+            return text, "openrouter", model, False
         except HTTPException as primary_exc:
+            record_ai_request(
+                provider="openrouter",
+                model=settings.OPENROUTER_MODEL,
+                fallback=False,
+                outcome="error",
+                duration_seconds=time.perf_counter() - t0,
+            )
             if has_groq:
                 logger.info("Primary provider OpenRouter failed (%s); falling back to Groq.", primary_exc.status_code)
-                text = await call_groq_llm(prompt)
-                return text, "groq", get_last_used_model(), True
+                t1 = time.perf_counter()
+                try:
+                    text = await call_groq_llm(prompt)
+                    model = get_last_used_model()
+                    record_ai_request(
+                        provider="groq",
+                        model=model,
+                        fallback=True,
+                        outcome="success",
+                        duration_seconds=time.perf_counter() - t1,
+                    )
+                    return text, "groq", model, True
+                except Exception:
+                    record_ai_request(
+                        provider="groq",
+                        model=settings.GROQ_MODEL,
+                        fallback=True,
+                        outcome="error",
+                        duration_seconds=time.perf_counter() - t1,
+                    )
+                    raise
             raise
     else:
+        t0 = time.perf_counter()
         try:
             text = await call_groq_llm(prompt)
-            return text, "groq", get_last_used_model(), False
+            model = get_last_used_model()
+            record_ai_request(
+                provider="groq",
+                model=model,
+                fallback=False,
+                outcome="success",
+                duration_seconds=time.perf_counter() - t0,
+            )
+            return text, "groq", model, False
         except HTTPException as primary_exc:
+            record_ai_request(
+                provider="groq",
+                model=settings.GROQ_MODEL,
+                fallback=False,
+                outcome="error",
+                duration_seconds=time.perf_counter() - t0,
+            )
             if has_openrouter:
                 logger.info("Primary provider Groq failed (%s); falling back to OpenRouter.", primary_exc.status_code)
-                text = await call_openrouter_llm(prompt)
-                return text, "openrouter", get_last_used_model(), True
+                t1 = time.perf_counter()
+                try:
+                    text = await call_openrouter_llm(prompt)
+                    model = get_last_used_model()
+                    record_ai_request(
+                        provider="openrouter",
+                        model=model,
+                        fallback=True,
+                        outcome="success",
+                        duration_seconds=time.perf_counter() - t1,
+                    )
+                    return text, "openrouter", model, True
+                except Exception:
+                    record_ai_request(
+                        provider="openrouter",
+                        model=settings.OPENROUTER_MODEL,
+                        fallback=True,
+                        outcome="error",
+                        duration_seconds=time.perf_counter() - t1,
+                    )
+                    raise
             raise
 
 

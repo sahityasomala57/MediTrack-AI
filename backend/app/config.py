@@ -92,6 +92,10 @@ class Settings(BaseSettings):
     RATE_LIMIT_MAX_BUCKETS: int = 10000
     TRUSTED_PROXY_IPS: str = ""
 
+    # Lightweight Prometheus metrics (external scraper; no embedded Prometheus/Grafana)
+    METRICS_ENABLED: bool = True
+    METRICS_TOKEN: str = ""
+
     @property
     def trusted_proxy_ips_set(self) -> set[str]:
         """Return explicit proxy IPs permitted to supply X-Forwarded-For headers."""
