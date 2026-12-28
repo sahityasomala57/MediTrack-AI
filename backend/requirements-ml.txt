@@ -1,0 +1,13 @@
+# Optional local ML dependencies for full CPU TrOCR OCR and E5/FAISS embeddings.
+# NOT installed in the low-memory Render production Docker image (512 MB RAM).
+# For Linux CPU-only PyTorch wheels, install with:
+#   pip install --index-url https://download.pytorch.org/whl/cpu torch>=2.4.0
+#   pip install -r requirements-ml.txt
+-r requirements.txt
+
+transformers>=4.44.0
+torch>=2.4.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+faiss-cpu>=1.8.0
+sentence-transformers>=3.2.0

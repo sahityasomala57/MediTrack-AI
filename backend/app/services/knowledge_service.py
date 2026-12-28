@@ -372,9 +372,13 @@ async def seed_default_knowledge_base() -> dict[str, int]:
             )
             added_docs += 1
 
+    # In low-memory / lexical mode, never load Sentence Transformers, PyTorch, or FAISS.
+    total_chunks = await chunks_col.count_documents({})
+    if not settings.use_vector_rag:
+        return {"added_docs": added_docs, "indexed_chunks": total_chunks}
+
     # Ensure in-memory FAISS index is loaded and synced with MongoDB chunks
     loaded_count = load_index()
-    total_chunks = await chunks_col.count_documents({})
     if total_chunks > 0 and (added_docs > 0 or not has_vectors() or loaded_count != total_chunks):
         indexed = await rebuild_medical_vector_index()
         return {"added_docs": added_docs, "indexed_chunks": indexed}

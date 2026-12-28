@@ -1623,6 +1623,23 @@ def extract_text_from_document(
                         )
                         continue
 
+                    # Scanned PDF page: skip heavy local TrOCR when disabled in low-memory mode
+                    if not settings.is_local_trocr_enabled:
+                        pages.append(
+                            OCRPageResult(
+                                page_number=page_num,
+                                text="",
+                                method="manual_review_required",
+                                confidence=None,
+                                note=(
+                                    "Scanned image OCR (TrOCR) is disabled in low-memory production mode. "
+                                    "Please upload a digital PDF with selectable text or enter the medicine details manually."
+                                ),
+                                diagnostics=[],
+                            )
+                        )
+                        continue
+
                     # Scanned PDF page: rasterize and run No-Tesseract Hybrid TrOCR
                     pix = page.get_pixmap(dpi=dpi)
                     img_bytes = pix.tobytes("png")
@@ -1645,22 +1662,37 @@ def extract_text_from_document(
     else:
         if stage_callback:
             stage_callback("extracting_text")
-        try:
-            with Image.open(file_path) as img:
-                ocr_text, ocr_conf, method, note, diag = _run_hybrid_ocr_with_diagnostics(img)
-        except Exception:
-            return [], "", "Unable to open or preprocess image document."
-
-        pages.append(
-            OCRPageResult(
-                page_number=1,
-                text=ocr_text,
-                method=method if ocr_text else "failed",
-                confidence=ocr_conf,
-                note=note,
-                diagnostics=diag,
+        if not settings.is_local_trocr_enabled:
+            pages.append(
+                OCRPageResult(
+                    page_number=1,
+                    text="",
+                    method="manual_review_required",
+                    confidence=None,
+                    note=(
+                        "Scanned image OCR (TrOCR) is disabled in low-memory production mode. "
+                        "Please upload a digital PDF with selectable text or enter the medicine details manually."
+                    ),
+                    diagnostics=[],
+                )
             )
-        )
+        else:
+            try:
+                with Image.open(file_path) as img:
+                    ocr_text, ocr_conf, method, note, diag = _run_hybrid_ocr_with_diagnostics(img)
+            except Exception:
+                return [], "", "Unable to open or preprocess image document."
+
+            pages.append(
+                OCRPageResult(
+                    page_number=1,
+                    text=ocr_text,
+                    method=method if ocr_text else "failed",
+                    confidence=ocr_conf,
+                    note=note,
+                    diagnostics=diag,
+                )
+            )
 
     combined_text = "\n\n".join(
         f"--- Page {p.page_number} ---\n{p.text}" for p in pages if p.text.strip()
@@ -2482,39 +2514,60 @@ async def _call_groq_structuring(redacted_ocr_text: str) -> dict[str, Any]:
 
     configured_model = settings.GROQ_MODEL.strip() or "llama-3.3-70b-versatile"
 
-    async def _complete(model_name: str) -> str:
-        completion = await client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"OCR Text (PII redacted; no image provided):\n{redacted_ocr_text}"},
-            ],
-            temperature=0.0,
-            max_tokens=1200,
-            response_format={"type": "json_object"},
-        )
-        return completion.choices[0].message.content or ""
+    from app.services.langfuse_service import (
+        classify_error_category,
+        extract_token_usage,
+        trace_llm_generation,
+    )
 
-    try:
-        raw_content = await _complete(configured_model)
-        _LAST_STRUCTURING_MODEL = configured_model
-    except (NotFoundError, BadRequestError) as exc:
-        err_low = str(exc).lower()
-        if any(tok in err_low for tok in ("decommissioned", "model_not_found", "does not exist", "not found")):
-            from app.services.assistant_service import _pick_fallback_groq_model
+    with trace_llm_generation(
+        operation="prescription_structuring",
+        provider="groq",
+        model=configured_model,
+        fallback=False,
+    ) as obs_state:
+        async def _complete(model_name: str) -> str:
+            completion = await client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"OCR Text (PII redacted; no image provided):\n{redacted_ocr_text}"},
+                ],
+                temperature=0.0,
+                max_tokens=1200,
+                response_format={"type": "json_object"},
+            )
+            obs_state.usage_details = extract_token_usage(completion)
+            return completion.choices[0].message.content or ""
 
-            fallback_model = await _pick_fallback_groq_model(client, configured_model)
-            if not fallback_model:
-                raise
-            raw_content = await _complete(fallback_model)
-            _LAST_STRUCTURING_MODEL = fallback_model
-        else:
+        try:
+            try:
+                raw_content = await _complete(configured_model)
+                _LAST_STRUCTURING_MODEL = configured_model
+                obs_state.model = configured_model
+            except (NotFoundError, BadRequestError) as exc:
+                err_low = str(exc).lower()
+                if any(tok in err_low for tok in ("decommissioned", "model_not_found", "does not exist", "not found")):
+                    from app.services.assistant_service import _pick_fallback_groq_model
+
+                    fallback_model = await _pick_fallback_groq_model(client, configured_model)
+                    if not fallback_model:
+                        raise
+                    raw_content = await _complete(fallback_model)
+                    _LAST_STRUCTURING_MODEL = fallback_model
+                    obs_state.model = fallback_model
+                else:
+                    raise
+
+            parsed = json.loads(raw_content)
+            if not isinstance(parsed, dict):
+                raise ValueError("Groq structuring output must be a JSON object.")
+            obs_state.outcome = "success"
+            return parsed
+        except Exception as exc:
+            obs_state.outcome = "error"
+            obs_state.error_category = classify_error_category(exc)
             raise
-
-    parsed = json.loads(raw_content)
-    if not isinstance(parsed, dict):
-        raise ValueError("Groq structuring output must be a JSON object.")
-    return parsed
 
 
 def _classify_groq_structuring_error(exc: Exception) -> str:

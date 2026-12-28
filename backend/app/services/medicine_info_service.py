@@ -360,6 +360,15 @@ async def search_dailymed_names(query: str, limit: int = 5) -> list[dict[str, An
         return []
 
 
+def _candidate_term_variants(raw_term: str) -> set[str]:
+    """Return lowercase term plus conservative plural stem (skipping words ending in ss/is/us)."""
+    term = raw_term.strip().lower()
+    variants = {term}
+    if len(term) >= 6 and term.endswith("s") and not term.endswith(("ss", "is", "us")):
+        variants.add(term[:-1])
+    return variants
+
+
 async def check_drug_interactions(medicines: list[str]) -> dict[str, Any]:
     """Cross-reference official openFDA label `drug_interactions` sections.
 
@@ -401,35 +410,49 @@ async def check_drug_interactions(medicines: list[str]) -> dict[str, Any]:
     for med_a, label_a in labels_by_med.items():
         if not label_a:
             continue
-        inter_text = (label_a.get("drug_interactions_text") or "")
-        if not inter_text:
+        searchable_sections: list[tuple[str, str]] = []
+        if label_a.get("drug_interactions_text"):
+            searchable_sections.append(("drug_interactions", label_a["drug_interactions_text"]))
+        if label_a.get("warnings"):
+            searchable_sections.append(("warnings", label_a["warnings"]))
+        if label_a.get("precautions"):
+            searchable_sections.append(("precautions", label_a["precautions"]))
+        if not searchable_sections:
             continue
-        low_text = inter_text.lower()
         for med_b in cleaned_meds:
             if med_b.lower() == med_a.lower():
                 continue
             label_b = labels_by_med.get(med_b)
-            candidate_terms = {med_b.lower()}
+            candidate_terms = _candidate_term_variants(med_b)
             if label_b and label_b.get("generic_name"):
                 for tok in re.split(r"[,;/ ]+", label_b["generic_name"].lower()):
                     if len(tok) >= 4:
-                        candidate_terms.add(tok)
-            matched_term = next(
-                (t for t in candidate_terms if re.search(rf"\b{re.escape(t)}\b", low_text)),
-                None,
-            )
+                        candidate_terms.update(_candidate_term_variants(tok))
+            matched_term: str | None = None
+            matched_text = ""
+            for _sec_name, sec_text in searchable_sections:
+                low_text = sec_text.lower()
+                hit = next(
+                    (t for t in candidate_terms if re.search(rf"\b{re.escape(t)}\b", low_text)),
+                    None,
+                )
+                if hit:
+                    matched_term = hit
+                    matched_text = sec_text
+                    break
             if matched_term:
                 pair_key = tuple(sorted((med_a.lower(), med_b.lower())))
                 if pair_key in seen_pairs:
                     continue
                 seen_pairs.add(pair_key)
-                match_pos = low_text.find(matched_term)
+                low_matched = matched_text.lower()
+                match_pos = low_matched.find(matched_term)
                 start_idx = max(0, match_pos - 220) if match_pos >= 0 else 0
-                end_idx = min(len(inter_text), start_idx + 650)
-                excerpt = inter_text[start_idx:end_idx].strip()
+                end_idx = min(len(matched_text), start_idx + 650)
+                excerpt = matched_text[start_idx:end_idx].strip()
                 if start_idx > 0:
                     excerpt = "..." + excerpt
-                if end_idx < len(inter_text):
+                if end_idx < len(matched_text):
                     excerpt = excerpt + "..."
                 findings.append(
                     {

@@ -1,0 +1,10 @@
+// Centralized FastAPI service exports (Supabase JWT authenticated, no /api/v1 prefix).
+export { httpClient, fetchProtectedBlob } from './httpClient'
+export { authService } from './authService'
+export { prescriptionService } from './prescriptionService'
+export { medicineService } from './medicineService'
+export { reminderService } from './reminderService'
+export { medicationLogService } from './medicationLogService'
+export { notificationService } from './notificationService'
+export { assistantService } from './assistantService'
+export { reportService } from './reportService'

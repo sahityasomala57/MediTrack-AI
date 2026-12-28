@@ -4,7 +4,10 @@ WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PORT=8000
+    PORT=8000 \
+    RAG_MODE=lexical \
+    RAG_STARTUP_SYNC_ENABLED=false \
+    OCR_ENABLE_LOCAL_TROCR=false
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \

@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     TESSERACT_CMD: str = ""
     # No-Tesseract Hybrid CPU OCR settings (TrOCR)
     OCR_ENABLE_HYBRID: bool = True
+    OCR_ENABLE_LOCAL_TROCR: bool | None = None  # None = auto (False in production, True otherwise)
     OCR_PRINTED_MODEL: str = "microsoft/trocr-small-printed"
     OCR_HANDWRITTEN_MODEL: str = "microsoft/trocr-small-handwritten"
     OCR_ENABLE_PRINTED_MODEL: bool = True
@@ -91,6 +92,15 @@ class Settings(BaseSettings):
     RATE_LIMIT_MAX_BUCKETS: int = 10000
     TRUSTED_PROXY_IPS: str = ""
 
+    # Lightweight Prometheus metrics (external scraper; no embedded Prometheus/Grafana)
+    METRICS_ENABLED: bool = True
+    METRICS_TOKEN: str = ""
+
+    # Optional Langfuse LLM observability (metadata-only; never captures prompts/PII)
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    LANGFUSE_BASE_URL: str = "https://cloud.langfuse.com"
+
     @property
     def trusted_proxy_ips_set(self) -> set[str]:
         """Return explicit proxy IPs permitted to supply X-Forwarded-For headers."""
@@ -101,6 +111,8 @@ class Settings(BaseSettings):
         }
 
     # Groq Cloud, OpenRouter & RAG settings (API keys must only be stored in .env)
+    RAG_MODE: str = "auto"  # "auto" | "lexical" | "vector"
+    RAG_STARTUP_SYNC_ENABLED: bool | None = None  # None = auto (False in production, True otherwise)
     AI_PRIMARY_PROVIDER: str = "groq"
     GROQ_API_KEY: str = ""
     AI_API_KEY: str = ""
@@ -117,6 +129,38 @@ class Settings(BaseSettings):
     RAG_MIN_SIMILARITY: float = 0.79
     RAG_CHUNK_SIZE: int = 700
     RAG_CHUNK_OVERLAP: int = 120
+
+    @property
+    def use_vector_rag(self) -> bool:
+        """Return True when FAISS + local E5 embedding retrieval should be used."""
+        mode = self.RAG_MODE.strip().lower()
+        if mode == "vector":
+            return True
+        if mode == "lexical":
+            return False
+        # "auto": avoid loading PyTorch / Sentence Transformers in production (512 MB limit)
+        return self.ENVIRONMENT.strip().lower() != "production"
+
+    @property
+    def should_run_rag_startup_sync(self) -> bool:
+        """Return True when startup should sync the medical knowledge base / warm embeddings."""
+        if self.RAG_STARTUP_SYNC_ENABLED is not None:
+            return bool(self.RAG_STARTUP_SYNC_ENABLED)
+        return self.ENVIRONMENT.strip().lower() != "production"
+
+    @property
+    def is_local_trocr_enabled(self) -> bool:
+        """Return True when local CPU TrOCR inference is permitted."""
+        if not self.OCR_ENABLE_HYBRID:
+            return False
+        if self.OCR_ENABLE_LOCAL_TROCR is not None:
+            return bool(self.OCR_ENABLE_LOCAL_TROCR)
+        return self.ENVIRONMENT.strip().lower() != "production"
+
+    @property
+    def is_langfuse_configured(self) -> bool:
+        """Return True when Langfuse public and secret keys are both configured."""
+        return bool(self.LANGFUSE_PUBLIC_KEY.strip() and self.LANGFUSE_SECRET_KEY.strip())
 
     @property
     def is_supabase_storage_configured(self) -> bool:

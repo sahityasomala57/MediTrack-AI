@@ -243,6 +243,7 @@ class MedicineResponse(BaseModel):
     morning_dose: str | None = None
     afternoon_dose: str | None = None
     evening_dose: str | None = None
+    bedtime_dose: str | None = None
     duration: str | None = None
     start_date: date | None = None
     end_date: date | None = None

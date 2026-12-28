@@ -11,7 +11,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.config import settings
 
 _RATE_BUCKETS: OrderedDict[str, deque[float]] = OrderedDict()
-_EXEMPT_PATHS = {"/", "/health", "/health/database", "/health/ready", "/docs", "/redoc", "/openapi.json"}
+_EXEMPT_PATHS = {"/", "/health", "/health/database", "/health/ready", "/metrics", "/docs", "/redoc", "/openapi.json"}
 
 
 def reset_rate_limiter() -> None:

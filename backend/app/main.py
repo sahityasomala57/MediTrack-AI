@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -16,6 +16,10 @@ from app.database import (
     check_database_connection,
     close_mongodb_connection,
     connect_to_mongodb,
+)
+from app.middleware.metrics import (
+    PrometheusMetricsMiddleware,
+    build_metrics_response,
 )
 from app.middleware.security import RateLimitMiddleware, SecurityHeadersMiddleware
 from app.routes.adherence import router as adherence_router
@@ -34,6 +38,7 @@ from app.routes.reminders import router as reminders_router
 from app.routes.users import router as users_router
 from app.services.embedding_service import preload_embedding_model
 from app.services.knowledge_service import seed_default_knowledge_base
+from app.services.langfuse_service import shutdown_langfuse
 from app.services.prescription_service import (
     recover_stale_processing_prescriptions,
     shutdown_background_ocr_tasks,
@@ -45,12 +50,12 @@ from app.services.vector_store_service import has_vectors, load_index
 
 
 async def _warm_rag_resources() -> None:
-    """Seed public medical references and warm the embedding model without blocking startup."""
+    """Seed public medical references and optionally warm embeddings without blocking startup."""
     try:
         await seed_default_knowledge_base()
     except Exception as exc:
         logger.warning("Medical knowledge base startup sync skipped (%s).", type(exc).__name__)
-    if has_vectors():
+    if settings.use_vector_rag and has_vectors():
         try:
             await asyncio.to_thread(preload_embedding_model)
         except Exception as exc:
@@ -61,7 +66,8 @@ async def _warm_rag_resources() -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Manage startup and shutdown lifecycle for shared resources."""
     connected = await connect_to_mongodb()
-    load_index()
+    if settings.use_vector_rag:
+        load_index()
     warmup_task: asyncio.Task[None] | None = None
     sched_task: asyncio.Task[None] | None = None
     stop_event = asyncio.Event()
@@ -70,7 +76,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await recover_stale_processing_prescriptions()
         except Exception as exc:
             logger.warning("Stale PROCESSING prescription recovery skipped (%s).", type(exc).__name__)
-        warmup_task = asyncio.create_task(_warm_rag_resources())
+        if settings.should_run_rag_startup_sync:
+            warmup_task = asyncio.create_task(_warm_rag_resources())
         if settings.SCHEDULER_ENABLED:
             sched_task = asyncio.create_task(scheduler_loop(stop_event))
     try:
@@ -87,6 +94,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
         await shutdown_background_ocr_tasks()
+        shutdown_langfuse()
         await close_mongodb_connection()
 
 
@@ -101,6 +109,7 @@ app = FastAPI(
 
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(PrometheusMetricsMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
@@ -160,6 +169,12 @@ async def health_check() -> dict[str, str]:
     }
 
 
+@app.get("/metrics", tags=["Observability"], include_in_schema=False)
+async def prometheus_metrics(request: Request) -> Response:
+    """Expose lightweight Prometheus metrics with optional bearer-token protection."""
+    return build_metrics_response(request)
+
+
 @app.get("/health/database", tags=["Health"])
 async def database_health_check() -> JSONResponse:
     """Check MongoDB connectivity without exposing credentials or internals."""
@@ -186,7 +201,9 @@ async def readiness_check() -> JSONResponse:
         "last_scheduler_tick": get_last_scheduler_tick(),
         "web_push_configured": push_state["web_push_available"],
         "groq_configured": bool(settings.resolved_groq_api_key),
-        "rag_vectors_loaded": has_vectors(),
+        "rag_mode": "vector" if settings.use_vector_rag else "lexical",
+        "rag_vectors_loaded": has_vectors() if settings.use_vector_rag else False,
+        "local_trocr_enabled": settings.is_local_trocr_enabled,
         "supabase_auth_configured": bool(settings.resolved_supabase_jwks_url),
     }
     return JSONResponse(
