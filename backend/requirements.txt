@@ -1,4 +1,5 @@
-# Core API framework & development server
+
+# Core API framework & production server
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 
@@ -15,28 +16,29 @@ PyJWT[crypto]>=2.9.0
 # Legacy password hashing (deprecated — Supabase Auth is now the sole provider)
 pwdlib[argon2]>=0.2.1
 
-# Prescription upload, image preprocessing, PDF handling & Hybrid CPU OCR (TrOCR)
+# File uploads, image validation, and native digital PDF text extraction
 python-multipart>=0.0.12
 Pillow>=10.4.0
 pymupdf>=1.24.0
 numpy>=1.26.0
 scipy>=1.11.0
+
+# Optional local OCR / TrOCR dependencies
 transformers>=4.44.0
 torch>=2.4.0
 sentencepiece>=0.2.0
-protobuf>=4.25.0
-# Deprecated (no longer required in the active OCR path)
-pytesseract>=0.3.13
 
 # Timezone database support (required on Windows for zoneinfo)
 tzdata>=2024.1
 
-# RAG AI Assistant (Groq Cloud, Sentence Transformers, FAISS)
+# AI Assistant (Groq Cloud & OpenRouter via httpx)
 groq>=0.11.0
-faiss-cpu>=1.8.0
-sentence-transformers>=3.2.0
 
-# Testing
+# Observability (lightweight Prometheus exposition format & optional Langfuse tracing)
+prometheus-client>=0.21.0
+langfuse>=5.0.0
+
+# Testing & HTTP client
 pytest>=8.3.0
 pytest-asyncio>=0.24.0
 httpx>=0.27.0
