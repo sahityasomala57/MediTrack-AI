@@ -75,23 +75,108 @@ const PROGRESS_STAGES = [
   { key: 'completed', label: 'Ready for review' },
 ]
 
+const DURATION_PARSE_RE = /(?:(?:for|x)\s*)?(\d+)\s*(day|days|wk|wks|week|weeks|mo|month|months)\b/i
+
+function isPositiveDoseValue(value) {
+  const cleaned = String(value || '').trim().toLowerCase()
+  return Boolean(cleaned && !['0', 'none', 'nil', '-', 'no', 'false'].includes(cleaned))
+}
+
 function parseRegimenSlotPreview(pattern) {
   const clean = String(pattern || '').replace(/\s+/g, '')
-  const match = clean.match(/^((?:1\/2|[01]))-((?:1\/2|[01]))-((?:1\/2|[01]))$/)
-  if (!match) return null
-  const [, m, a, e] = match
+  const match4 = clean.match(/^((?:1\/2|[01]))-((?:1\/2|[01]))-((?:1\/2|[01]))-((?:1\/2|[01]))$/)
+  const match3 = clean.match(/^((?:1\/2|[01]))-((?:1\/2|[01]))-((?:1\/2|[01]))$/)
+  if (!match4 && !match3) return null
+  const [, m, a, e, b = '0'] = match4 || match3
   const active = []
   if (m !== '0') active.push('morning')
   if (a !== '0') active.push('afternoon')
   if (e !== '0') active.push('evening')
+  if (b !== '0') active.push('bedtime')
   let freq = clean
-  const hasHalf = [m, a, e].includes('1/2')
+  const hasHalf = [m, a, e, b].includes('1/2')
   if (hasHalf && active.length > 0) freq = `Half dose in ${active.join(' and ')}`
   else if (active.length === 1) freq = `Once daily (${active[0][0].toUpperCase()}${active[0].slice(1)})`
   else if (active.length === 2 && m !== '0' && e !== '0') freq = 'Twice daily (Morning and evening)'
-  else if (active.length === 3) freq = 'Three times daily (Morning, afternoon and evening)'
-  else if (active.length === 2) freq = active.map(s => s[0].toUpperCase() + s.slice(1)).join(' and ')
-  return { morning_dose: m, afternoon_dose: a, evening_dose: e, frequency: freq }
+  else if (active.length === 3 && b === '0') freq = 'Three times daily (Morning, afternoon and evening)'
+  else if (active.length > 1) freq = active.map(s => s[0].toUpperCase() + s.slice(1)).join(' and ')
+  return { morning_dose: m, afternoon_dose: a, evening_dose: e, bedtime_dose: b, frequency: freq }
+}
+
+function resolveReminderPreviewSlots(med, slotTimes) {
+  const slots = []
+  const addSlot = (key, label) => {
+    const entry = `${label} (${slotTimes[key]})`
+    if (!slots.includes(entry)) slots.push(entry)
+  }
+
+  const pat = parseRegimenSlotPreview(med.frequency_pattern || med.frequency)
+  if (pat) {
+    if (pat.morning_dose !== '0') addSlot('morning', 'Morning')
+    if (pat.afternoon_dose !== '0') addSlot('afternoon', 'Afternoon')
+    if (pat.evening_dose !== '0') addSlot('evening', 'Evening')
+    if (pat.bedtime_dose !== '0') addSlot('bedtime', 'Bedtime')
+  } else {
+    const fLow = String(med.frequency || '').trim().toLowerCase()
+    if (fLow && !fLow.includes('as needed') && !/\bprn\b/.test(fLow)) {
+      if (
+        ['four times', '4 times', '4x daily', '4x a day', 'every 6 hour', 'every 6 hr'].some(k => fLow.includes(k)) ||
+        /\bqid\b/.test(fLow)
+      ) {
+        addSlot('morning', 'Morning')
+        addSlot('afternoon', 'Afternoon')
+        addSlot('evening', 'Evening')
+        addSlot('bedtime', 'Bedtime')
+      } else if (
+        ['three times', '3 times', '3x daily', '3x a day', 'thrice', 'every 8 hour', 'every 8 hr'].some(k => fLow.includes(k)) ||
+        /\b(tds|tid)\b/.test(fLow)
+      ) {
+        addSlot('morning', 'Morning')
+        addSlot('afternoon', 'Afternoon')
+        addSlot('evening', 'Evening')
+      } else if (
+        ['twice', '2 times', '2x daily', '2x a day', 'every 12 hour', 'every 12 hr'].some(k => fLow.includes(k)) ||
+        /\b(bd|bid)\b/.test(fLow)
+      ) {
+        addSlot('morning', 'Morning')
+        addSlot('evening', 'Evening')
+      } else if (
+        [
+          'once daily',
+          'once a day',
+          '1x daily',
+          '1x a day',
+          'every 24 hour',
+          'every day',
+          'every morning',
+          'every afternoon',
+          'every evening',
+          'every night',
+        ].some(k => fLow.includes(k)) ||
+        /\b(od|qd|daily)\b/.test(fLow)
+      ) {
+        if (fLow.includes('afternoon') || fLow.includes('midday') || fLow.includes('noon')) {
+          addSlot('afternoon', 'Afternoon')
+        } else if (fLow.includes('evening')) {
+          addSlot('evening', 'Evening')
+        } else if (fLow.includes('bedtime') || fLow.includes('night')) {
+          addSlot('bedtime', 'Bedtime')
+        } else {
+          addSlot('morning', 'Morning')
+        }
+      } else if (fLow.includes('bedtime') || fLow.includes('at night') || /\bhs\b/.test(fLow)) {
+        addSlot('bedtime', 'Bedtime')
+      }
+    }
+  }
+
+  if (isPositiveDoseValue(med.morning_dose)) addSlot('morning', 'Morning')
+  if (isPositiveDoseValue(med.afternoon_dose)) addSlot('afternoon', 'Afternoon')
+  if (isPositiveDoseValue(med.evening_dose)) addSlot('evening', 'Evening')
+  if (isPositiveDoseValue(med.bedtime_dose)) addSlot('bedtime', 'Bedtime')
+
+  const hasValidDuration = Boolean(med.end_date || DURATION_PARSE_RE.test(String(med.duration || '')))
+  return { slots, hasValidDuration, ready: slots.length > 0 && hasValidDuration }
 }
 
 function mapBackendPrescriptionToDrafts(rx, { preferOriginal = false } = {}) {
@@ -1195,24 +1280,7 @@ export default function Upload() {
                             evening: '20:00',
                             bedtime: '22:00',
                           }
-                          const pat = parseRegimenSlotPreview(med.frequency_pattern || med.frequency)
-                          const fLow = String(med.frequency || '').toLowerCase()
-                          const slots = []
-                          if (pat) {
-                            if (pat.morning_dose !== '0') slots.push(`Morning (${slotTimes.morning})`)
-                            if (pat.afternoon_dose !== '0') slots.push(`Afternoon (${slotTimes.afternoon})`)
-                            if (pat.evening_dose !== '0') slots.push(`Evening (${slotTimes.evening})`)
-                          } else if (fLow.includes('three times') || fLow.includes('thrice') || /\b(tds|tid)\b/.test(fLow)) {
-                            slots.push(`Morning (${slotTimes.morning})`, `Afternoon (${slotTimes.afternoon})`, `Evening (${slotTimes.evening})`)
-                          } else if (fLow.includes('twice') || /\b(bd|bid)\b/.test(fLow)) {
-                            slots.push(`Morning (${slotTimes.morning})`, `Evening (${slotTimes.evening})`)
-                          } else if (fLow.includes('bedtime') || /\bhs\b/.test(fLow)) {
-                            slots.push(`Bedtime (${slotTimes.bedtime})`)
-                          } else if (fLow.includes('once daily') || fLow.includes('once a day') || /\b(od|qd)\b/.test(fLow)) {
-                            slots.push(fLow.includes('afternoon') ? `Afternoon (${slotTimes.afternoon})` : fLow.includes('evening') ? `Evening (${slotTimes.evening})` : `Morning (${slotTimes.morning})`)
-                          }
-                          const hasDuration = Boolean(med.duration?.trim() || med.end_date)
-                          const ready = slots.length > 0 && hasDuration
+                          const { slots, ready } = resolveReminderPreviewSlots(med, slotTimes)
                           return (
                             <li key={med.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 dark:bg-slate-800/70">
                               <span className="font-medium text-slate-800 dark:text-slate-100">{med.name || 'Unnamed medicine'}</span>
