@@ -1,3 +1,4 @@
+
 # Core API framework & production server
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
@@ -15,11 +16,17 @@ PyJWT[crypto]>=2.9.0
 # Legacy password hashing (deprecated — Supabase Auth is now the sole provider)
 pwdlib[argon2]>=0.2.1
 
-# File uploads, image validation, and native digital PDF text extraction (no PyTorch/TrOCR)
+# File uploads, image validation, and native digital PDF text extraction
 python-multipart>=0.0.12
 Pillow>=10.4.0
 pymupdf>=1.24.0
 numpy>=1.26.0
+scipy>=1.11.0
+
+# Optional local OCR / TrOCR dependencies
+transformers>=4.44.0
+torch>=2.4.0
+sentencepiece>=0.2.0
 
 # Timezone database support (required on Windows for zoneinfo)
 tzdata>=2024.1

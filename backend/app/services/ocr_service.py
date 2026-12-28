@@ -780,6 +780,13 @@ def _load_trocr_bundle(model_id: str) -> tuple[Any, Any]:
             f"Missing tokenizer dependency while loading '{model_id}' "
             "(install 'sentencepiece' for trocr-small models)."
         ) from exc
+    except ValueError as exc:
+        if "sentencepiece" in str(exc).lower() or "tokenizer" in str(exc).lower():
+            raise RuntimeError(
+                f"Missing tokenizer dependency while loading '{model_id}' "
+                "(install 'sentencepiece' for trocr-small models)."
+            ) from exc
+        raise
     except OSError as exc:
         raise RuntimeError(
             f"Unable to load Hugging Face OCR model '{model_id}' "
@@ -2063,7 +2070,7 @@ def parse_prescription_text(
         if (
             _SIGNA_INLINE_RE.match(line_text)
             or _SIGNA_START_RE.match(line_text)
-            or _FOOD_RE.search(line_text)
+            or _FOOD_RE.match(line_text)
             or _DURATION_RE.match(line_text)
             or _FREQ_RE.match(line_text)
             or _REGIMEN_RE.match(line_text)
